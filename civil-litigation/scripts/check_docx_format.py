@@ -156,7 +156,9 @@ def check(path, doctype=None, is_template=False, tracked=False, author=None):
     titles = [p for p in ps if attr(p, "jc", "val") == "center" and f'<w:sz w:val="{TITLE_SZ}"/>' in p and text(p)]
     r.add(bool(titles), "第4节 文书标题二号加粗居中", text(titles[0]) if titles else "未找到二号居中段")
     if titles:
-        r.add("<w:b/>" in titles[0], "第4节 标题加粗", "")
+        # 兼容 <w:b/> 与 OOXML 等价写法 <w:b w:val="1"/> / <w:b w:val="true"/>，排除 0/false
+        is_bold = bool(re.search(r'<w:b(?:\s+w:val="(?:1|true)")?\s*/>', titles[0]))
+        r.add(is_bold, "第4节 标题加粗", "" if is_bold else "未检到加粗标记（支持 <w:b/> 与 w:val=1/true）")
         r.add(" " not in text(titles[0]) and "　" not in text(titles[0]), "第4节 标题不加字间距", text(titles[0]))
 
     # 8 页脚域
@@ -179,6 +181,24 @@ def check(path, doctype=None, is_template=False, tracked=False, author=None):
         r.add(True, "范本模式：占位符不计为错", f"{len(holes)} 处待填")
     else:
         r.add(not holes, "无遗留占位符{{…}}", f"{len(holes)} 处：{holes[:3]}")
+
+    # 非模板落款日期统一汉字数字
+    cizhi_idxs = [idx for idx, p in enumerate(ps) if text(p) == "此致"]
+    if cizhi_idxs:
+        tail_ps = [p for p in ps[cizhi_idxs[-1] + 1:] if text(p)]
+        date_candidates = [p for p in tail_ps if attr(p, "jc", "val") == "right"] or tail_ps[-3:]
+    else:
+        non_empty = [p for p in ps if text(p)]
+        date_candidates = non_empty[-5:]
+    if not is_template:
+        arabic_sign_dates = []
+        for p in date_candidates:
+            t = text(p)
+            if len(t) <= 30 and re.fullmatch(r"\s*\d{4}(?:年\s*\d{1,2}月\s*\d{1,2}日|-\d{1,2}-\d{1,2})\s*", t):
+                arabic_sign_dates.append(t)
+        r.add(not arabic_sign_dates, "第7节 落款日期使用汉字数字",
+              f"发现阿拉伯数字日期：{arabic_sign_dates}，请改为汉字（如「二〇二七年一月一日」）"
+              if arabic_sign_dates else "")
 
     if doctype:
         r.add(len(ps) >= 4, "第10节 首部至少四段", f"共 {len(ps)} 段")
