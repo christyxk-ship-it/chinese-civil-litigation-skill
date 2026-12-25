@@ -12,14 +12,15 @@
   "fonts": {"fangsong": "仿宋 ttf/ttc 路径"},   // 可省，省略时按 FONT_CANDIDATES 依次找；本脚本只用仿宋
   "cover": {
     "title": "被告《XX》证据",
-    "lines": ["案件名第一行", "案件名第二行", "案号：【待定】", "",
-              "提交人：……", "委托诉讼代理人：……", "二〇二六年十月【】日"]
+    "lines": ["案件名称", "已明确且需列示的案号"],
+    "signature_lines": ["申诉人：……", "申诉代理人：……律师", "二〇二六年十二月　　日"]
   },
   "items": [
-    {"num": "1", "name": "证据名称（与目录docx一致）",      "pdfs": ["内容PDF路径", ...], "images": [["图片路径", "图下说明或null"], ...]}
+    {"num": "1", "name": "证据名称（与目录docx一致）", "content": "目录中的证据内容", "purpose": "目录中的证明目的", "pdfs": ["内容PDF路径", ...], "images": [["图片路径", "图下说明或null"], ...]}
   ]
 }
 
+旧配置 cover.lines 仍可读取；新配置将落款单列 signature_lines。content/purpose 可含对应标签。
 结构：封面(1页) + 目录页(项数多时自动续页) + 每项[分隔页 + 内容页]，全卷连续页码「第 X 页，共 Y 页」底部居中。
 图片按 EXIF 方向转正；带旋转标记的扫描页先把旋转落到内容上，页码始终盖在阅读方向的底部。
 页码映射写 tmp_dir/page_map.json（{"total": N, "map": {"1": [起,止], ...}}），供证据目录 docx 页码列回填。
@@ -30,6 +31,7 @@ import json
 import os
 import sys
 from io import BytesIO
+from xml.sax.saxutils import escape
 
 from PIL import Image, ImageOps
 from pypdf import PdfReader, PdfWriter
@@ -104,34 +106,86 @@ def image_page_pdf(path, caption=None):
     return b
 
 
-def divider_pdf(num, name):
-    # 分隔页只放证据编号与名称；来源说明不写上分隔页，来源信息在目录 docx 第三列首段
+def bold_text(c, text, x, y, size, center=False):
+    """用填充加描边形成可见的仿宋加粗，避免同一字体换名却未加粗。"""
+    c.saveState()
+    c.setLineWidth(size * 0.026)
+    if center:
+        x -= pdfmetrics.stringWidth(text, "FS", size) / 2
+    t = c.beginText(x, y)
+    t.setFont("FS", size)
+    t.setTextRenderMode(2)
+    t.textOut(text)
+    c.drawText(t)
+    c.restoreState()
+
+
+def divider_pdf(num, name, content="", purpose=""):
     b = BytesIO()
     c = canvas.Canvas(b, pagesize=A4)
-    c.setFont("FS-B", 30)
+    c.setFont("FS", 30)
     c.drawCentredString(PW / 2, PH - 6.5 * cm, f"证据{num}")
-    c.setLineWidth(1)
     c.line(4 * cm, PH - 7.2 * cm, PW - 4 * cm, PH - 7.2 * cm)
-    p = Paragraph(name, ParagraphStyle("n", fontName="FS-B", fontSize=15, leading=24, alignment=1))
-    _, h = p.wrapOn(c, PW - 6 * cm, 12 * cm)
-    p.drawOn(c, 3 * cm, PH - 8.2 * cm - h)
+    p = Paragraph(escape(name), ParagraphStyle("n", fontName="FS", fontSize=15, leading=24, alignment=1, wordWrap="CJK"))
+    _, h = p.wrap(PW - 6 * cm, PH)
+    y = PH - 8.2 * cm - h
+    c.saveState()
+    c.setLineWidth(0.4)
+    c._code.append("2 Tr")
+    p.drawOn(c, 3 * cm, y)
+    c._code.append("0 Tr")
+    c.restoreState()
+    y -= 32
+    # 旧配置可以加载，但缺少说明时明确告知调用者补齐。
+    for label, text in [("证据内容：", content), ("证明目的：", purpose)]:
+        if not text:
+            print(f"警告：证据{num}缺少{label}，请按当前证据目录补齐配置。")
+            continue
+        if text.startswith(label):
+            text = text[len(label):]
+        style = ParagraphStyle("body", fontName="FS", fontSize=14, leading=24,
+                               firstLineIndent=70, wordWrap="CJK")
+        p = Paragraph(escape(text).replace("\n", "<br/>"), style)
+        _, h = p.wrap(PW - 150, PH)
+        if y - h < 2.5 * cm:
+            c.showPage()
+            y = PH - 3 * cm
+            c.setFont("FS", 15)
+            c.drawCentredString(PW / 2, y, f"证据{num}（续）")
+            y -= 32
+        if y - h < 2.5 * cm:
+            raise ValueError(f"证据{num}的{label}超过单页容量，请先调整名称页排版。")
+        p.drawOn(c, 75, y - h)
+        bold_text(c, label, 75, y - 14, 14)
+        y -= h + 16
     c.showPage()
     c.save()
     b.seek(0)
     return b
 
 
-def cover_pdf(title, lines):
+def cover_pdf(title, lines, signature_lines=None):
     b = BytesIO()
     c = canvas.Canvas(b, pagesize=A4)
-    c.setFont("FS-B", 26)
-    c.drawCentredString(PW / 2, PH - 8 * cm, title)
+    bold_text(c, title, PW / 2, PH - 8 * cm, 26, center=True)
     c.setFont("FS", 13)
     y = PH - 10.5 * cm
     for ln in lines:
+        # 兼容旧配置；空案号占位行省略，已填写案号保留。
+        compact = ln.replace(" ", "").replace("：", ":")
+        if compact in ("案号:", "案号:【待定】", "案号【待定】", "案号:待定"):
+            continue
         if ln:
-            c.drawCentredString(PW / 2, y, ln)
+            if signature_lines is None and (ln.startswith(("提交人", "申诉人", "原告", "被告", "申请人", "委托诉讼代理人", "申诉代理人")) or ln.startswith("二〇")):
+                c.drawRightString(PW - 90, y, ln)
+            else:
+                c.drawCentredString(PW / 2, y, ln)
         y -= 0.9 * cm
+    if signature_lines is not None:
+        y -= 0.9 * cm
+        for ln in signature_lines:
+            c.drawRightString(PW - 90, y, ln)
+            y -= 0.9 * cm
     c.showPage()
     c.save()
     b.seek(0)
@@ -190,7 +244,7 @@ def main(cfg_path):
     # 第一遍：生成各项内容到缓冲
     item_bufs = []
     for it in cfg["items"]:
-        bufs = [divider_pdf(it["num"], it["name"])]
+        bufs = [divider_pdf(it["num"], it["name"], it.get("content", ""), it.get("purpose", ""))]
         for f in it.get("pdfs", []):
             if not os.path.isfile(f):
                 sys.exit(f"内容 PDF 不存在: {f}")
@@ -221,7 +275,7 @@ def main(cfg_path):
         sys.exit("目录页数未收敛，请检查证据项名称长度")
 
     writer = PdfWriter()
-    for src in [cover_pdf(cfg["cover"]["title"], cfg["cover"]["lines"]), toc]:
+    for src in [cover_pdf(cfg["cover"]["title"], cfg["cover"].get("lines", []), cfg["cover"].get("signature_lines")), toc]:
         for p in PdfReader(src).pages:
             writer.add_page(p)
     for _, bufs in item_bufs:
@@ -244,8 +298,8 @@ def main(cfg_path):
         c.showPage()
         c.save()
         ob.seek(0)
+        page = final.add_page(page)
         page.merge_page(PdfReader(ob).pages[0])
-        final.add_page(page)
 
     with open(cfg["output"], "wb") as f:
         final.write(f)
